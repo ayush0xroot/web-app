@@ -337,7 +337,7 @@
               </div>
 
               <mat-card-actions class="layout-row layout-xs-column layout-align-center gap-5px">
-                <button type="button" mat-raised-button (click)="printReceipt()">
+                <button type="button" mat-raised-button [disabled]="isPrintingReceipt" (click)="printReceipt()">
                   {{ 'labels.buttons.PRINT' | translate }}
                 </button>
                 <button type="button" mat-raised-button color="primary" (click)="done()">

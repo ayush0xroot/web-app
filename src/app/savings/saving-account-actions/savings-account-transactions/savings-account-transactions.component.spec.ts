@@ -14,13 +14,15 @@ import { FaIconLibrary } from '@fortawesome/angular-fontawesome';
 import { faCheckCircle, faExclamationCircle, faExclamationTriangle } from '@fortawesome/free-solid-svg-icons';
 import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { of, Subject, throwError } from 'rxjs';
-import { HttpErrorResponse } from '@angular/common/http';
-import { describe, it, expect, jest } from '@jest/globals';
+import { HttpErrorResponse, HttpHeaders, HttpResponse } from '@angular/common/http';
+import { describe, it, expect, jest, beforeEach, afterEach } from '@jest/globals';
 
 import { Dates } from 'app/core/utils/dates';
 import { SettingsService } from 'app/settings/settings.service';
 import { SavingsService } from 'app/savings/savings.service';
+import { ReportsService } from 'app/reports/reports.service';
 import { PendingApprovalService } from 'app/core/maker-checker/pending-approval.service';
+import { environment } from '../../../../environments/environment';
 import { SavingsAccountTransactionsComponent } from './savings-account-transactions.component';
 
 describe('SavingsAccountTransactionsComponent', () => {
@@ -32,7 +34,8 @@ describe('SavingsAccountTransactionsComponent', () => {
   const setup = async (
     actionName: 'Deposit' | 'Withdrawal' | 'Force Withdrawal' = 'Deposit',
     decimalPlaces = 6,
-    actionData: Record<string, unknown> = {}
+    actionData: Record<string, unknown> = {},
+    settingsOverrides: Record<string, unknown> = {}
   ) => {
     await TestBed.configureTestingModule({
       imports: [
@@ -74,7 +77,8 @@ describe('SavingsAccountTransactionsComponent', () => {
           useValue: {
             businessDate,
             dateFormat: 'dd MMMM yyyy',
-            language: { code: 'en' }
+            language: { code: 'en' },
+            ...settingsOverrides
           }
         },
         {
@@ -82,6 +86,12 @@ describe('SavingsAccountTransactionsComponent', () => {
           useValue: {
             executeSavingsAccountTransactionsCommand: jest.fn(() => of({ resourceId: 1 })),
             forceWithdrawal: jest.fn(() => of({ resourceId: 1 }))
+          }
+        },
+        {
+          provide: ReportsService,
+          useValue: {
+            getPentahoRunReportData: jest.fn(() => of(new HttpResponse<ArrayBuffer>()))
           }
         },
         {
@@ -576,6 +586,261 @@ describe('SavingsAccountTransactionsComponent', () => {
       expect(navigate).toHaveBeenCalledWith(['../../transactions'], expect.any(Object));
       expect(component.transactionResponse).toBeNull();
       expect(send).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('printReceipt', () => {
+    const originalCreateObjectURL = URL.createObjectURL;
+    const originalRevokeObjectURL = URL.revokeObjectURL;
+    let printSpy: jest.SpiedFunction<typeof window.print>;
+    let openSpy: jest.SpiedFunction<typeof window.open>;
+    let createUrlSpy: jest.Mock;
+    let revokeUrlSpy: jest.Mock;
+
+    const pdfResponse = (content = '%PDF-1.4\n', contentType = 'application/pdf', status = 200) => {
+      const bytes = new Uint8Array(content.length);
+      for (let i = 0; i < content.length; i++) {
+        bytes[i] = content.charCodeAt(i);
+      }
+      return new HttpResponse<ArrayBuffer>({
+        status,
+        headers: new HttpHeaders({ 'Content-Type': contentType }),
+        body: bytes.buffer
+      });
+    };
+
+    beforeEach(() => {
+      printSpy = jest.spyOn(window, 'print').mockImplementation(() => undefined);
+      openSpy = jest.spyOn(window, 'open').mockImplementation(() => ({ opener: window }) as unknown as Window);
+      createUrlSpy = jest.fn(() => 'blob:receipt-1');
+      revokeUrlSpy = jest.fn();
+      URL.createObjectURL = createUrlSpy as unknown as typeof URL.createObjectURL;
+      URL.revokeObjectURL = revokeUrlSpy as unknown as typeof URL.revokeObjectURL;
+    });
+
+    afterEach(() => {
+      fixture?.destroy();
+      printSpy.mockRestore();
+      openSpy.mockRestore();
+      URL.createObjectURL = originalCreateObjectURL;
+      URL.revokeObjectURL = originalRevokeObjectURL;
+    });
+
+    it('requests SavingsDepositReceipt with the transaction id and opens the PDF for a deposit', async () => {
+      await setup(
+        'Deposit',
+        2,
+        {},
+        { tenantIdentifier: 'tenant-a', language: { code: 'fr' }, dateFormat: 'yyyy-MM-dd' }
+      );
+      const reports = TestBed.inject(ReportsService);
+      const getReport = jest.spyOn(reports, 'getPentahoRunReportData').mockReturnValue(of(pdfResponse()));
+      const openedWindow = { opener: window } as unknown as Window;
+      openSpy.mockReturnValue(openedWindow);
+      component.transactionResponse = { resourceId: 123 };
+
+      component.printReceipt();
+
+      expect(getReport).toHaveBeenCalledWith(
+        'SavingsDepositReceipt',
+        { 'output-type': 'PDF', R_transactionId: '123' },
+        'tenant-a',
+        'fr',
+        'yyyy-MM-dd'
+      );
+      expect(createUrlSpy).toHaveBeenCalledTimes(1);
+      expect(openSpy).toHaveBeenCalledWith('blob:receipt-1', '_blank');
+      expect(openedWindow.opener).toBeNull();
+      expect(printSpy).not.toHaveBeenCalled();
+    });
+
+    it('uses default tenant, locale, date format, and handles transaction id 0', async () => {
+      await setup('Deposit', 2, {}, { tenantIdentifier: undefined, language: undefined, dateFormat: undefined });
+      const getReport = jest
+        .spyOn(TestBed.inject(ReportsService), 'getPentahoRunReportData')
+        .mockReturnValue(of(pdfResponse('%PDF-2.0\n', 'APPLICATION/PDF; charset=binary')));
+      component.transactionResponse = { resourceId: 0 };
+
+      component.printReceipt();
+
+      expect(getReport).toHaveBeenCalledWith(
+        'SavingsDepositReceipt',
+        { 'output-type': 'PDF', R_transactionId: '0' },
+        environment.fineractPlatformTenantId,
+        'en',
+        'dd MMMM yyyy'
+      );
+      expect(openSpy).toHaveBeenCalledWith('blob:receipt-1', '_blank');
+      expect(printSpy).not.toHaveBeenCalled();
+    });
+
+    it('ignores overlapping print clicks while the report request is pending', async () => {
+      await setup('Deposit');
+      const pending = new Subject<HttpResponse<ArrayBuffer>>();
+      const getReport = jest.spyOn(TestBed.inject(ReportsService), 'getPentahoRunReportData').mockReturnValue(pending);
+      component.transactionResponse = { resourceId: 45 };
+
+      component.printReceipt();
+      component.printReceipt();
+
+      expect(getReport).toHaveBeenCalledTimes(1);
+      expect(component.isPrintingReceipt).toBe(true);
+      pending.next(pdfResponse());
+      pending.complete();
+      expect(component.isPrintingReceipt).toBe(false);
+    });
+
+    it('downloads the PDF and revokes the popup URL when the browser blocks the popup', async () => {
+      await setup('Deposit');
+      jest.spyOn(TestBed.inject(ReportsService), 'getPentahoRunReportData').mockReturnValue(of(pdfResponse()));
+      openSpy.mockReturnValue(null);
+      const clickSpy = jest.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+      createUrlSpy.mockReturnValueOnce('blob:popup').mockReturnValueOnce('blob:download');
+      component.transactionResponse = { resourceId: 88 };
+
+      component.printReceipt();
+
+      expect(openSpy).toHaveBeenCalledWith('blob:popup', '_blank');
+      expect(revokeUrlSpy).toHaveBeenCalledWith('blob:popup');
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      expect(printSpy).not.toHaveBeenCalled();
+      clickSpy.mockRestore();
+    });
+
+    it('revokes the previous receipt blob URL when printing again and on destroy', async () => {
+      await setup('Deposit');
+      jest.spyOn(TestBed.inject(ReportsService), 'getPentahoRunReportData').mockReturnValue(of(pdfResponse()));
+      createUrlSpy.mockReturnValueOnce('blob:first').mockReturnValueOnce('blob:second');
+      component.transactionResponse = { resourceId: 12 };
+
+      component.printReceipt();
+      component.printReceipt();
+      expect(revokeUrlSpy).toHaveBeenCalledWith('blob:first');
+
+      fixture.destroy();
+      expect(revokeUrlSpy).toHaveBeenCalledWith('blob:second');
+    });
+
+    it.each([
+      [
+        'non-PDF content type',
+        pdfResponse('%PDF-1.4\n', 'text/html')
+      ],
+      [
+        'invalid PDF header',
+        pdfResponse('not a pdf document', 'application/pdf')
+      ],
+      [
+        'empty body',
+        pdfResponse('', 'application/pdf')
+      ],
+      [
+        'non-ArrayBuffer body',
+        new HttpResponse<any>({
+          status: 200,
+          headers: new HttpHeaders({ 'Content-Type': 'application/pdf' }),
+          body: 'string-body'
+        })
+      ]
+    ])('falls back to window.print for %s', async (_label, response) => {
+      await setup('Deposit');
+      jest.spyOn(TestBed.inject(ReportsService), 'getPentahoRunReportData').mockReturnValue(of(response));
+      component.transactionResponse = { resourceId: 55 };
+
+      component.printReceipt();
+
+      expect(printSpy).toHaveBeenCalledTimes(1);
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(component.isPrintingReceipt).toBe(false);
+    });
+
+    it('falls back to window.print when the report request fails', async () => {
+      await setup('Deposit');
+      jest
+        .spyOn(TestBed.inject(ReportsService), 'getPentahoRunReportData')
+        .mockReturnValue(throwError(() => new HttpErrorResponse({ status: 404 })));
+      component.transactionResponse = { resourceId: 55 };
+
+      component.printReceipt();
+
+      expect(printSpy).toHaveBeenCalledTimes(1);
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(component.isPrintingReceipt).toBe(false);
+    });
+
+    it.each([
+      [
+        'null',
+        null
+      ],
+      [
+        'undefined',
+        undefined
+      ],
+      [
+        'empty string',
+        ''
+      ],
+      [
+        'whitespace',
+        '   '
+      ],
+      [
+        'NaN',
+        NaN
+      ],
+      [
+        'Infinity',
+        Infinity
+      ],
+      [
+        'object',
+        {}
+      ]
+    ])('falls back to window.print when transaction resourceId is %s', async (_label, resourceId) => {
+      await setup('Deposit');
+      const getReport = jest.spyOn(TestBed.inject(ReportsService), 'getPentahoRunReportData');
+      component.transactionResponse = { resourceId };
+
+      component.printReceipt();
+
+      expect(getReport).not.toHaveBeenCalled();
+      expect(printSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('disables the print button while the receipt request is pending and ignores destroy errors', async () => {
+      await setup('Deposit', 2);
+      setAmount(50);
+      component.confirmTransaction();
+      fixture.detectChanges();
+      const pending = new Subject<HttpResponse<ArrayBuffer>>();
+      jest.spyOn(TestBed.inject(ReportsService), 'getPentahoRunReportData').mockReturnValue(pending);
+      const printButton = Array.from(fixture.nativeElement.querySelectorAll('button')).find(
+        (button) => (button as HTMLButtonElement).textContent?.trim() === 'labels.buttons.PRINT'
+      ) as HTMLButtonElement;
+      expect(printButton.disabled).toBe(false);
+
+      printButton.click();
+      fixture.detectChanges();
+      expect(printButton.disabled).toBe(true);
+
+      fixture.destroy();
+      pending.error(new HttpErrorResponse({ status: 500 }));
+      expect(printSpy).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      'Withdrawal',
+      'Force Withdrawal'
+    ] as const)('keeps window.print without calling the deposit report for %s', async (actionName) => {
+      await setup(actionName);
+      const getReport = jest.spyOn(TestBed.inject(ReportsService), 'getPentahoRunReportData');
+      component.transactionResponse = { resourceId: 77 };
+
+      component.printReceipt();
+
+      expect(getReport).not.toHaveBeenCalled();
+      expect(printSpy).toHaveBeenCalledTimes(1);
     });
   });
 });

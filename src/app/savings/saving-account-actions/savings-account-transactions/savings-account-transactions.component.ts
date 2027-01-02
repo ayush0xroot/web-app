@@ -21,17 +21,20 @@ import { FormGroup, FormBuilder, Validators, FormControl, ReactiveFormsModule } 
 import { Router, ActivatedRoute, RouterLink } from '@angular/router';
 import { MatStepper, MatStepperModule } from '@angular/material/stepper';
 import { TranslateService } from '@ngx-translate/core';
-import { HttpErrorResponse } from '@angular/common/http';
+import { HttpErrorResponse, HttpResponse } from '@angular/common/http';
 
 /** rxjs Imports */
-import { Observable } from 'rxjs';
+import { EMPTY, Observable, catchError, finalize, timeout } from 'rxjs';
 
 /** Custom Services */
 import { financialRestrictionError } from '../../shared/financial-restriction-error';
 import { smallestTransactionAmount } from '../../shared/smallest-transaction-amount';
 import { SavingsService } from '../../savings.service';
+import { ReportsService } from 'app/reports/reports.service';
 import { SettingsService } from 'app/settings/settings.service';
 import { Dates } from 'app/core/utils/dates';
+import { downloadBlob } from 'app/core/utils/file-download.utils';
+import { environment } from '../../../../environments/environment';
 import { Currency } from 'app/shared/models/general.model';
 import { InputAmountComponent } from '../../../shared/input-amount/input-amount.component';
 import { MatSlideToggle } from '@angular/material/slide-toggle';
@@ -82,6 +85,7 @@ export class SavingsAccountTransactionsComponent implements OnInit {
   private router = inject(Router);
   private dateUtils = inject(Dates);
   private savingsService = inject(SavingsService);
+  private reportsService = inject(ReportsService);
   private settingsService = inject(SettingsService);
   private destroyRef = inject(DestroyRef);
   private cdr = inject(ChangeDetectorRef);
@@ -133,6 +137,8 @@ export class SavingsAccountTransactionsComponent implements OnInit {
   submittedValues: any = null;
   /** Flag to track if transaction is being submitted */
   isSubmitting: boolean = false;
+  isPrintingReceipt = false;
+  private receiptBlobUrl: string | null = null;
 
   get minimumTransactionAmount(): number {
     return smallestTransactionAmount(this.currency);
@@ -158,6 +164,7 @@ export class SavingsAccountTransactionsComponent implements OnInit {
    * @param {SettingsService} settingsService Settings Service
    */
   constructor() {
+    this.destroyRef.onDestroy(() => this.releaseReceiptUrl());
     this.route.data.pipe(takeUntilDestroyed(this.destroyRef)).subscribe((data: { savingsAccountActionData: any }) => {
       this.paymentTypeOptions = data.savingsAccountActionData.paymentTypeOptions;
       if (data.savingsAccountActionData.currency) {
@@ -403,7 +410,76 @@ export class SavingsAccountTransactionsComponent implements OnInit {
    * Method to print transaction receipt.
    */
   printReceipt() {
-    window.print();
+    if (!this.transactionType.deposit) {
+      window.print();
+      return;
+    }
+    if (this.isPrintingReceipt) {
+      return;
+    }
+    const rawId = this.transactionResponse?.resourceId;
+    const transactionId =
+      (typeof rawId === 'number' && Number.isFinite(rawId)) || typeof rawId === 'string' ? String(rawId).trim() : '';
+    if (!transactionId) {
+      window.print();
+      return;
+    }
+    const data = {
+      'output-type': 'PDF',
+      R_transactionId: transactionId
+    };
+    const tenantIdentifier = this.settingsService.tenantIdentifier || environment.fineractPlatformTenantId;
+    const locale = this.settingsService.language?.code || 'en';
+    const dateFormat = this.settingsService.dateFormat || 'dd MMMM yyyy';
+    this.isPrintingReceipt = true;
+    this.cdr.markForCheck();
+    this.reportsService
+      .getPentahoRunReportData('SavingsDepositReceipt', data, tenantIdentifier, locale, dateFormat)
+      .pipe(
+        timeout(120000),
+        takeUntilDestroyed(this.destroyRef),
+        catchError(() => {
+          window.print();
+          return EMPTY;
+        }),
+        finalize(() => {
+          this.isPrintingReceipt = false;
+          this.cdr.markForCheck();
+        })
+      )
+      .subscribe((res: HttpResponse<ArrayBuffer>) => {
+        const contentType = (res?.headers?.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+        const body = res?.body;
+        if (
+          !res?.ok ||
+          contentType !== 'application/pdf' ||
+          !(body instanceof ArrayBuffer) ||
+          body.byteLength < 8 ||
+          !/^%PDF-(1\.[0-7]|2\.0)/.test(String.fromCharCode(...new Uint8Array(body, 0, 8)))
+        ) {
+          window.print();
+          return;
+        }
+        const file = new Blob([body], { type: 'application/pdf' });
+        const blobUrl = URL.createObjectURL(file);
+        const receiptWindow = window.open(blobUrl, '_blank');
+        if (receiptWindow) {
+          receiptWindow.opener = null;
+          this.releaseReceiptUrl();
+          this.receiptBlobUrl = blobUrl;
+        } else {
+          URL.revokeObjectURL(blobUrl);
+          const safeId = transactionId.replace(/[^a-zA-Z0-9_-]/g, '');
+          downloadBlob(file, `SavingsDepositReceipt-${safeId || 'receipt'}.pdf`);
+        }
+      });
+  }
+
+  private releaseReceiptUrl() {
+    if (this.receiptBlobUrl) {
+      URL.revokeObjectURL(this.receiptBlobUrl);
+      this.receiptBlobUrl = null;
+    }
   }
 
   /**
